@@ -38,6 +38,9 @@ type SessionFacts = {
   editErrors: number;
   loopBlocks: number;
   blockResends: number;
+  timeBudgetS: number;
+  timeBudgetEvents: string[];
+  handoverAfterLimit: boolean;
 };
 
 const POST_COMPACTION_STEPS = 15;
@@ -120,6 +123,7 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
     maxContextPct: null, compactions: [], loopPolice: {}, patterns: [],
     parentSession: "", harness: null, harnessVersions: [], harnessInherited: false,
     firstContextTokens: 0, editCalls: 0, editErrors: 0, loopBlocks: 0, blockResends: 0,
+    timeBudgetS: 0, timeBudgetEvents: [], handoverAfterLimit: false,
   };
   let lastBlockedSig: string | null = null;
   const calls = new Map<string, { sig: string; name: string; step: number }>();
@@ -151,6 +155,10 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
         break;
       case "custom":
         if (String(entry.customType).startsWith("pi-subagent:thread")) facts.isSubagent = true;
+        if (entry.customType === "time-budget" && entry.data?.event) {
+          facts.timeBudgetS ||= entry.data.budgetS ?? 0;
+          if (!facts.timeBudgetEvents.includes(entry.data.event)) facts.timeBudgetEvents.push(entry.data.event);
+        }
         if (entry.customType === "harness-stamp" && entry.data?.version) {
           facts.harness ??= entry.data;
           if (!facts.harnessVersions.includes(entry.data.version)) facts.harnessVersions.push(entry.data.version);
@@ -173,6 +181,7 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
         if (msg.role === "assistant") {
           facts.assistantTurns++;
           if (msg.model) inc(facts.models, msg.model);
+          if (msg.stopReason === "stop" && facts.timeBudgetEvents.includes("limit")) facts.handoverAfterLimit = true;
           if (msg.stopReason) {
             inc(facts.stopReasons, msg.stopReason);
             lastStop = msg.stopReason;
@@ -356,6 +365,12 @@ export function buildReport(sessions: SessionFacts[], sessionsDir: string): stri
     ``,
     table(["version", "first seen", "sessions", "start ctx p50", "loops /100 turns", "edit errors", "re-send after block", "malformed sessions", "changed"], versionRows),
     ``,
+    `## Subagent runtime`,
+    ``,
+    `All subagent sessions by wall-clock duration. The time budget columns count only sessions with \`time-budget\` entries (pi-setup extension).`,
+    ``,
+    table(["duration", "sessions", "with loops", "loops /100 turns", "budgeted", "warned", "hit limit", "handover after limit", "aborted"], subagentRows(sessions, isLoopy)),
+    ``,
     `## Failure patterns`,
     ``,
     `"After compaction" = share of events within ${POST_COMPACTION_STEPS} tool calls after a compaction.`,
@@ -417,6 +432,30 @@ function harnessRows(sessions: SessionFacts[], isLoopy: (s: SessionFacts) => boo
       `${pct(sum((s) => s.blockResends), sum((s) => s.loopBlocks))} of ${sum((s) => s.loopBlocks)}`,
       pct(list.filter((s) => s.patterns.some((p) => p.kind === "malformed_tool_call")).length, list.length),
       changed,
+    ];
+  });
+}
+
+function subagentRows(sessions: SessionFacts[], isLoopy: (s: SessionFacts) => boolean): (string | number)[][] {
+  const subagents = sessions.filter((s) => s.isSubagent && s.assistantTurns > 0);
+  const buckets: [string, number, number][] = [["< 10 min", 0, 10], ["10–30 min", 10, 30], ["30–60 min", 30, 60], ["> 60 min", 60, Infinity]];
+  return buckets.map(([label, lo, hi]) => {
+    const list = subagents.filter((s) => s.durationMin >= lo && s.durationMin < hi);
+    const turns = list.reduce((n, s) => n + s.assistantTurns, 0);
+    const events = list.reduce((n, s) => n + s.patterns.filter((p) => p.kind.startsWith("loop_police:") || LOOP_KINDS.has(p.kind)).length, 0);
+    const budgeted = list.filter((s) => s.timeBudgetS > 0);
+    const had = (event: string) => budgeted.filter((s) => s.timeBudgetEvents.includes(event)).length;
+    const limited = budgeted.filter((s) => s.timeBudgetEvents.includes("limit"));
+    return [
+      label,
+      list.length,
+      pct(list.filter(isLoopy).length, list.length),
+      (100 * events / Math.max(1, turns)).toFixed(1),
+      budgeted.length,
+      pct(had("warn"), budgeted.length),
+      pct(limited.length, budgeted.length),
+      pct(limited.filter((s) => s.handoverAfterLimit).length, limited.length),
+      pct(had("abort"), budgeted.length),
     ];
   });
 }
