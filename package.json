@@ -1,0 +1,9 @@
+{
+  "name": "pi-distill",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Distill pi session traces into failure-pattern reports (AHE experience observability).",
+  "engines": { "node": ">=23.6" },
+  "scripts": { "distill": "node distill.ts" }
+}
