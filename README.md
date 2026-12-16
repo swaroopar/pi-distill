@@ -47,3 +47,35 @@ Subagent sessions inherit their parent's stamp. Older sessions show as `unstampe
 | `context_pressure` | peak context ≥80% of the model's `contextWindow` |
 
 Steps are tool-call indices within the session. Session branches are read in file order.
+
+## Where it fits
+
+pi-distill is one part of a harness-tuning loop for the pi coding agent with local models:
+
+1. **Harness as files in git** — [pi-setup](https://github.com/swaroopar/pi-setup) holds the
+   config, prompts and extensions, with every package pinned. Each change is logged with a
+   prediction in `pi-setup/docs/harness-changes.md`.
+2. **Traces** — pi's own session files, plus hidden `harness-stamp` and `time-budget` entries
+   written by pi-setup extensions.
+3. **Distill** — this tool: per-session facts → pattern counts → a report per harness version.
+4. **Verify** — compare the next harness version's row against the prediction.
+
+## References
+
+- **AHE — Agentic Harness Engineering: Observability-Driven Automatic Evolution of Coding-Agent
+  Harnesses.** arXiv [2604.25850](https://arxiv.org/abs/2604.25850), code:
+  [china-qijizhifeng/agentic-harness-engineering](https://github.com/china-qijizhifeng/agentic-harness-engineering).
+  Keep the model fixed and improve only the harness, with three kinds of observability:
+  components as files (pi-setup), experience distilled from traces (this tool), and decisions
+  with written predictions (`harness-changes.md`).
+- **Freehand: The Bitter Lesson Comes to Agent Harnesses** (Microsoft Research). arXiv
+  [2612.02442](https://arxiv.org/abs/2612.02442), code:
+  [microsoft/FreeHand](https://github.com/microsoft/FreeHand). A minimal harness (one bash tool,
+  model-managed memory, a per-turn meter of context size, tokens, cost and elapsed time). Its
+  advantage reverses on lower-tier models, where preset structure still helps — relevant for local
+  Qwen. Source of the queued status-meter change.
+- **Prompting Claude Opus 5.5 → Time signals for multiagent harnesses** (Anthropic docs,
+  [link](https://platform.claude.com/docs/en/build-with-claude/prompt-engineering/prompting-claude-opus-5-5#time-signals-for-multi-agent-harnesses)).
+  "Claude Opus 5.5 is highly responsive to information about elapsed time": show the elapsed
+  time against a budget on every message back to the model. Basis of pi-setup's subagent time
+  budget; measured by Anthropic on Claude, tested here on Qwen.
