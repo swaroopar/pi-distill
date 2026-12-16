@@ -165,7 +165,8 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
           if (!facts.timeBudgetEvents.includes(entry.data.event)) facts.timeBudgetEvents.push(entry.data.event);
         }
         if (entry.customType === "harness-stamp" && entry.data?.version) {
-          facts.harness ??= entry.data;
+          // Use the stamp active when the first assistant turn ran (a model switch at startup re-stamps).
+          if (!facts.harness || facts.assistantTurns === 0) facts.harness = entry.data;
           if (!facts.harnessVersions.includes(entry.data.version)) facts.harnessVersions.push(entry.data.version);
         }
         break;
