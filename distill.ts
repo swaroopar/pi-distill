@@ -29,6 +29,15 @@ type SessionFacts = {
   compactions: { step: number; tokensBefore: number | null }[];
   loopPolice: Record<string, number>;
   patterns: Pattern[];
+  parentSession: string;
+  harness: Record<string, any> | null;
+  harnessVersions: string[];
+  harnessInherited: boolean;
+  firstContextTokens: number;
+  editCalls: number;
+  editErrors: number;
+  loopBlocks: number;
+  blockResends: number;
 };
 
 const POST_COMPACTION_STEPS = 15;
@@ -109,7 +118,10 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
     models: {}, mainModel: "", userMessages: 0, assistantTurns: 0, toolCalls: 0, toolsByName: {},
     toolErrors: 0, stopReasons: {}, endState: "empty", maxContextTokens: 0, contextWindow: null,
     maxContextPct: null, compactions: [], loopPolice: {}, patterns: [],
+    parentSession: "", harness: null, harnessVersions: [], harnessInherited: false,
+    firstContextTokens: 0, editCalls: 0, editErrors: 0, loopBlocks: 0, blockResends: 0,
   };
+  let lastBlockedSig: string | null = null;
   const calls = new Map<string, { sig: string; name: string; step: number }>();
   const history: { sig: string; result: string; isError: boolean; step: number }[] = [];
   const reported = new Set<string>();
@@ -132,12 +144,17 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
         facts.id = entry.id ?? "";
         facts.project = entry.cwd ?? "";
         facts.isSubagent ||= Boolean(entry.parentSession);
+        facts.parentSession = entry.parentSession ?? "";
         break;
       case "session_info":
         facts.name = entry.name ?? facts.name;
         break;
       case "custom":
         if (String(entry.customType).startsWith("pi-subagent:thread")) facts.isSubagent = true;
+        if (entry.customType === "harness-stamp" && entry.data?.version) {
+          facts.harness ??= entry.data;
+          if (!facts.harnessVersions.includes(entry.data.version)) facts.harnessVersions.push(entry.data.version);
+        }
         break;
       case "compaction":
         facts.compactions.push({ step: facts.toolCalls, tokensBefore: entry.tokensBefore ?? null });
@@ -165,6 +182,7 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
           const usage = msg.usage ?? {};
           const context = (usage.input ?? 0) + (usage.cacheRead ?? 0);
           if (context > facts.maxContextTokens) facts.maxContextTokens = context;
+          if (context && !facts.firstContextTokens) facts.firstContextTokens = context;
           for (const part of Array.isArray(msg.content) ? msg.content : []) {
             if (part?.type !== "toolCall") continue;
             facts.toolCalls++;
@@ -177,6 +195,18 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
           const text = textOf(msg.content);
           const step = call?.step ?? facts.toolCalls;
           const loopLabel = text.startsWith("⚠️") ? LOOP_POLICE_RE.exec(text)?.[1] : undefined;
+          if (lastBlockedSig !== null && call) {
+            if (call.sig === lastBlockedSig) facts.blockResends++;
+            lastBlockedSig = null;
+          }
+          if (loopLabel === "TOOL CALL LOOP" || loopLabel === "TOOL LOOP") {
+            facts.loopBlocks++;
+            lastBlockedSig = call?.sig ?? null;
+          }
+          if (msg.toolName === "edit" && !loopLabel) {
+            facts.editCalls++;
+            if (msg.isError) facts.editErrors++;
+          }
           if (loopLabel) {
             inc(facts.loopPolice, loopLabel);
             addPattern(`loop_police:${loopLabel}`, step, msg.toolName ?? "");
@@ -311,6 +341,7 @@ export function buildReport(sessions: SessionFacts[], sessionsDir: string): stri
     examples.push("");
   }
 
+  const versionRows = harnessRows(sessions, isLoopy);
   const dates = sessions.map((s) => s.start).filter(Boolean).sort();
   return [
     `# pi-distill report`,
@@ -318,6 +349,12 @@ export function buildReport(sessions: SessionFacts[], sessionsDir: string): stri
     `- Generated: ${new Date().toISOString()}`,
     `- Sessions: ${total} (${sessions.filter((s) => s.isSubagent).length} subagent), ${dates[0]?.slice(0, 10)} → ${dates.at(-1)?.slice(0, 10)}`,
     `- Source: \`${sessionsDir}\``,
+    ``,
+    `## By harness version`,
+    ``,
+    `Sessions grouped by the \`harness-stamp\` entry (pi-setup extension). Subagent sessions inherit their parent's stamp. "changed" lists components that differ from the previous version.`,
+    ``,
+    table(["version", "first seen", "sessions", "start ctx p50", "loops /100 turns", "edit errors", "re-send after block", "malformed sessions", "changed"], versionRows),
     ``,
     `## Failure patterns`,
     ``,
@@ -346,6 +383,56 @@ export function buildReport(sessions: SessionFacts[], sessionsDir: string): stri
   ].join("\n");
 }
 
+function median(values: number[]): number {
+  const sorted = values.filter((v) => v > 0).sort((a, b) => a - b);
+  return sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0;
+}
+
+function harnessRows(sessions: SessionFacts[], isLoopy: (s: SessionFacts) => boolean): (string | number)[][] {
+  const groups = new Map<string, SessionFacts[]>();
+  for (const s of sessions) {
+    const key = s.harness?.version ?? "unstamped";
+    groups.set(key, [...(groups.get(key) ?? []), s]);
+  }
+  const ordered = [...groups.entries()].sort((a, b) => {
+    const first = (list: SessionFacts[]) => list.map((s) => s.start).sort()[0] ?? "";
+    return a[0] === "unstamped" ? -1 : b[0] === "unstamped" ? 1 : first(a[1]).localeCompare(first(b[1]));
+  });
+  let previous: Record<string, string> | null = null;
+  return ordered.map(([version, list]) => {
+    const sum = (f: (s: SessionFacts) => number) => list.reduce((n, s) => n + f(s), 0);
+    const loopEvents = sum((s) => s.patterns.filter((p) => p.kind.startsWith("loop_police:") || LOOP_KINDS.has(p.kind)).length);
+    const components: Record<string, string> | null = list[0].harness?.components ?? null;
+    const changed = components && previous
+      ? Object.keys(components).filter((k) => components[k] !== previous![k]).join(", ") || "-"
+      : "-";
+    if (components) previous = components;
+    return [
+      version,
+      list.map((s) => s.start).sort()[0]?.slice(0, 16).replace("T", " ") ?? "",
+      list.length,
+      median(list.filter((s) => !s.isSubagent).map((s) => s.firstContextTokens)),
+      (100 * loopEvents / Math.max(1, sum((s) => s.assistantTurns))).toFixed(1),
+      `${pct(sum((s) => s.editErrors), sum((s) => s.editCalls))} of ${sum((s) => s.editCalls)}`,
+      `${pct(sum((s) => s.blockResends), sum((s) => s.loopBlocks))} of ${sum((s) => s.loopBlocks)}`,
+      pct(list.filter((s) => s.patterns.some((p) => p.kind === "malformed_tool_call")).length, list.length),
+      changed,
+    ];
+  });
+}
+
+function inheritHarness(sessions: SessionFacts[]) {
+  const byFile = new Map(sessions.map((s) => [s.file, s]));
+  for (const s of sessions) {
+    let parent = s.harness ? undefined : byFile.get(s.parentSession);
+    for (let depth = 0; parent && !parent.harness && depth < 5; depth++) parent = byFile.get(parent.parentSession);
+    if (parent?.harness) {
+      s.harness = parent.harness;
+      s.harnessInherited = true;
+    }
+  }
+}
+
 function countKind(s: SessionFacts, kind: string): number {
   return s.patterns.filter((p) => p.kind === kind).length;
 }
@@ -358,6 +445,7 @@ function main() {
     const facts = distillSession(file, fs.readFileSync(file, "utf8").split("\n"), windows);
     if (facts && (!opts.since || facts.start >= opts.since)) sessions.push(facts);
   }
+  inheritHarness(sessions);
   fs.mkdirSync(opts.out, { recursive: true });
   fs.writeFileSync(path.join(opts.out, "sessions.jsonl"), sessions.map((s) => JSON.stringify(s)).join("\n") + "\n");
   fs.writeFileSync(path.join(opts.out, "report.md"), buildReport(sessions, opts.sessions));

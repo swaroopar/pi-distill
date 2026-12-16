@@ -20,7 +20,16 @@ Options: `--sessions DIR`, `--models FILE` (pi models.json, only `contextWindow`
 
 - `sessions.jsonl` — one line of facts per session: model, tool calls, errors, end state,
   max context size, compactions, loop-police detections, detected patterns with step numbers.
-- `report.md` — pattern counts, per-model table, loops vs compaction, top tool errors, example sessions.
+- `report.md` — per-harness-version table, pattern counts, per-model table, loops vs compaction, top tool errors, example sessions.
+
+## Harness versions
+
+pi-setup's `harness-stamp` extension writes a hidden `harness-stamp` entry into each session
+(hash of pi settings, prompts, blackhole/loop-police/subagent config, pi-setup and loop-police
+code, model settings and Splash server flags). The report groups sessions by that version, so
+each harness change gets its own row: start context, loops per 100 turns, edit error rate,
+re-send rate after a tool-loop block, malformed-call sessions, and which components changed.
+Subagent sessions inherit their parent's stamp. Older sessions show as `unstamped`.
 
 ## Patterns
 
