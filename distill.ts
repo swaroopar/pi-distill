@@ -387,7 +387,7 @@ export function buildReport(sessions: SessionFacts[], sessionsDir: string): stri
     ``,
     `## Handovers`,
     ``,
-    table(["subagents with HANDOVER", "continuation spawns", "continuations", "continuations that handed over again", "stopped without handover"], [handoverRow(sessions)]),
+    table(["finished in buffer", "subagents with HANDOVER", "continuation spawns", "continuations", "continuations that handed over again", "stopped without handover"], [handoverRow(sessions)]),
     ``,
     `## Failure patterns`,
     ``,
@@ -481,6 +481,7 @@ function subagentRows(sessions: SessionFacts[], isLoopy: (s: SessionFacts) => bo
 function handoverRow(sessions: SessionFacts[]): (string | number)[] {
   const continuations = sessions.filter((s) => s.isContinuation);
   return [
+    sessions.filter((s) => s.timeBudgetEvents.includes("buffer") && !s.timeBudgetEvents.includes("limit") && !s.handover && s.endState === "finished").length,
     sessions.filter((s) => s.isSubagent && s.handover).length,
     sessions.reduce((n, s) => n + s.continuationSpawns, 0),
     continuations.length,
