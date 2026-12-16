@@ -41,6 +41,9 @@ type SessionFacts = {
   timeBudgetS: number;
   timeBudgetEvents: string[];
   handoverAfterLimit: boolean;
+  handover: boolean;
+  isContinuation: boolean;
+  continuationSpawns: number;
 };
 
 const POST_COMPACTION_STEPS = 15;
@@ -124,7 +127,9 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
     parentSession: "", harness: null, harnessVersions: [], harnessInherited: false,
     firstContextTokens: 0, editCalls: 0, editErrors: 0, loopBlocks: 0, blockResends: 0,
     timeBudgetS: 0, timeBudgetEvents: [], handoverAfterLimit: false,
+    handover: false, isContinuation: false, continuationSpawns: 0,
   };
+  let sawUser = false;
   let lastBlockedSig: string | null = null;
   const calls = new Map<string, { sig: string; name: string; step: number }>();
   const history: { sig: string; result: string; isError: boolean; step: number }[] = [];
@@ -177,11 +182,19 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
         break;
       case "message": {
         const msg = entry.message ?? {};
-        if (msg.role === "user") facts.userMessages++;
+        if (msg.role === "user") {
+          facts.userMessages++;
+          if (!sawUser) facts.isContinuation = /^\s*CONTINUE FROM HANDOVER:/.test(textOf(msg.content));
+          sawUser = true;
+        }
         if (msg.role === "assistant") {
           facts.assistantTurns++;
           if (msg.model) inc(facts.models, msg.model);
-          if (msg.stopReason === "stop" && facts.timeBudgetEvents.includes("limit")) facts.handoverAfterLimit = true;
+          if (msg.stopReason === "stop") {
+            const reply = (Array.isArray(msg.content) ? msg.content : []).filter((c: any) => c?.type === "text").map((c: any) => c.text).join("").trim();
+            facts.handover = reply.startsWith("HANDOVER:");
+            if (facts.timeBudgetEvents.includes("limit")) facts.handoverAfterLimit = true;
+          }
           if (msg.stopReason) {
             inc(facts.stopReasons, msg.stopReason);
             lastStop = msg.stopReason;
@@ -196,6 +209,7 @@ export function distillSession(file: string, lines: string[], windows: Map<strin
             if (part?.type !== "toolCall") continue;
             facts.toolCalls++;
             inc(facts.toolsByName, part.name ?? "?");
+            if (part.name === "agent_spawn" && /^\s*CONTINUE FROM HANDOVER:/.test(String(part.arguments?.task ?? ""))) facts.continuationSpawns++;
             calls.set(part.id, { sig: `${part.name}:${hash(part.arguments)}`, name: part.name, step: facts.toolCalls });
           }
         }
@@ -371,6 +385,10 @@ export function buildReport(sessions: SessionFacts[], sessionsDir: string): stri
     ``,
     table(["duration", "sessions", "with loops", "loops /100 turns", "budgeted", "warned", "hit limit", "handover after limit", "aborted"], subagentRows(sessions, isLoopy)),
     ``,
+    `## Handovers`,
+    ``,
+    table(["subagents with HANDOVER", "continuation spawns", "continuations", "continuations that handed over again", "stopped without handover"], [handoverRow(sessions)]),
+    ``,
     `## Failure patterns`,
     ``,
     `"After compaction" = share of events within ${POST_COMPACTION_STEPS} tool calls after a compaction.`,
@@ -458,6 +476,17 @@ function subagentRows(sessions: SessionFacts[], isLoopy: (s: SessionFacts) => bo
       pct(had("abort"), budgeted.length),
     ];
   });
+}
+
+function handoverRow(sessions: SessionFacts[]): (string | number)[] {
+  const continuations = sessions.filter((s) => s.isContinuation);
+  return [
+    sessions.filter((s) => s.isSubagent && s.handover).length,
+    sessions.reduce((n, s) => n + s.continuationSpawns, 0),
+    continuations.length,
+    continuations.filter((s) => s.handover).length,
+    sessions.filter((s) => s.timeBudgetEvents.includes("abort") && !s.handover).length,
+  ];
 }
 
 function inheritHarness(sessions: SessionFacts[]) {
